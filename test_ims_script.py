@@ -9,7 +9,7 @@ ref_df = pd.read_csv("ref_ions.csv")
 
 # 3. 执行拟合（6 个参考核，deg=2 时 dof=3，deg=3 时 dof=2）
 cal = IMSMassCalibrator(db=db)
-res = cal.fit(ref_df, deg=2, estimate_sys_err=True)
+res = cal.fit(ref_df, deg=3, estimate_sys_err=True)
 
 print(f"Chebyshev 系数: {res.coeffs}")
 print(f"系数误差:       {res.perr}")

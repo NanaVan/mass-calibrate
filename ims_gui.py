@@ -11,8 +11,8 @@ from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLineEdit, QLabel, QSpinBox, QDoubleSpinBox, QCheckBox,
-    QTableWidget, QTableWidgetItem, QFileDialog, QMessageBox, QHeaderView,
-    QSplitter
+    QComboBox, QTableWidget, QTableWidgetItem, QFileDialog, QMessageBox,
+    QHeaderView, QSplitter
 )
 
 import matplotlib
@@ -21,7 +21,7 @@ from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT as NavigationToolbar
 from matplotlib.figure import Figure
 
-from ims_calibrator import IonDatabase, IMSMassCalibrator
+from ims_calibrator import IonDatabase, IMSMassCalibrator, BrhoCMassCalibrator
 
 
 class IMSCalibrationGUI(QMainWindow):
@@ -43,6 +43,9 @@ class IMSCalibrationGUI(QMainWindow):
     ]
     COL_IDX = {name: i for i, name in enumerate(COLUMNS)}
 
+    METHOD_CHEB = "cheb"
+    METHOD_BRHOC = "brho_c"
+
     COLOR_REF = QColor(215, 232, 255)   # 浅蓝：参考离子
     COLOR_FIT = QColor(255, 224, 224)   # 浅红：待测/估计离子
     COLOR_NONE = QColor(255, 255, 255)  # 白色：未选中
@@ -50,24 +53,34 @@ class IMSCalibrationGUI(QMainWindow):
     def __init__(self, db_path: str = "ionic_data.db"):
         super().__init__()
         self.setWindowTitle("IMS Mass Calibration Tool (PyQt5)")
-        self.resize(1450, 900)
+        self.resize(1500, 920)
 
         self.db_path = db_path
         self.db = IonDatabase(self.db_path) if os.path.exists(self.db_path) else None
-        self.calibrator = None
-        self.base_df = None      # 导入并查询数据库后的基础表
-        self.result_df = None    # 拟合预测后的完整结果表
+        self.base_df = None
         self._updating_table = False
+
+        # 按方法缓存计算结果，便于切换查看和双结果导出
+        self._reset_cache()
 
         self._init_ui()
         self._check_db_status()
+
+    def _reset_cache(self):
+        self.calibrators = {self.METHOD_CHEB: None, self.METHOD_BRHOC: None}
+        self.export_dfs = {self.METHOD_CHEB: None, self.METHOD_BRHOC: None}
+        self.pred_dfs = {self.METHOD_CHEB: None, self.METHOD_BRHOC: None}
+        self.ref_rows_cache = {self.METHOD_CHEB: None, self.METHOD_BRHOC: None}
+        self.status_msgs = {self.METHOD_CHEB: "", self.METHOD_BRHOC: ""}
+
+    def _current_method_key(self) -> str:
+        return self.METHOD_CHEB if self.combo_method.currentIndex() == 0 else self.METHOD_BRHOC
 
     def _init_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
         main_layout = QVBoxLayout(central)
 
-        # 使用 QSplitter 方便用户上下拖动调整图表与表格高度比例
         splitter = QSplitter(Qt.Vertical)
         main_layout.addWidget(splitter)
 
@@ -98,7 +111,6 @@ class IMSCalibrationGUI(QMainWindow):
         plot_layout.addLayout(right_box, 1)
         splitter.addWidget(plot_widget)
 
-        # 绑定鼠标移动事件，用于右下角显示坐标
         self.canvas_left.mpl_connect("motion_notify_event", lambda e: self._on_mouse_move(e, "Left"))
         self.canvas_right.mpl_connect("motion_notify_event", lambda e: self._on_mouse_move(e, "Right"))
 
@@ -107,7 +119,6 @@ class IMSCalibrationGUI(QMainWindow):
         bottom_layout = QVBoxLayout(bottom_widget)
         bottom_layout.setContentsMargins(0, 4, 0, 0)
 
-        # 控制栏（同一行）
         ctrl_layout = QHBoxLayout()
 
         self.btn_import = QPushButton("导入表格 (.csv)")
@@ -124,6 +135,13 @@ class IMSCalibrationGUI(QMainWindow):
         ctrl_layout.addWidget(self.btn_import)
         ctrl_layout.addWidget(self.edit_path, 2)
         ctrl_layout.addWidget(self.btn_db)
+
+        # 方法选择下拉框
+        ctrl_layout.addWidget(QLabel("方法:"))
+        self.combo_method = QComboBox()
+        self.combo_method.addItems(["Chebyshev", "(Bρ, C)"])
+        self.combo_method.currentIndexChanged.connect(self._on_method_changed)
+        ctrl_layout.addWidget(self.combo_method)
 
         ctrl_layout.addWidget(QLabel("阶数 deg:"))
         self.spin_deg = QSpinBox()
@@ -172,6 +190,16 @@ class IMSCalibrationGUI(QMainWindow):
         self.status_bar.addPermanentWidget(self.coord_label)
 
         self._init_empty_plots()
+
+    def _on_method_changed(self):
+        method = self._current_method_key()
+        self.spin_deg.setEnabled(method == self.METHOD_CHEB)
+
+        # 若切换的方法已有缓存结果，直接刷新界面展示
+        if self.pred_dfs[method] is not None:
+            self._fill_result_columns(self.pred_dfs[method])
+            self._update_plots(method)
+            self.status_bar.showMessage(self.status_msgs[method])
 
     def _init_empty_plots(self):
         self.ax_left.clear()
@@ -229,7 +257,6 @@ class IMSCalibrationGUI(QMainWindow):
             raw_df = pd.read_csv(path)
             raw_df.columns = [c.strip() for c in raw_df.columns]
 
-            # 兼容 sig_freq 与 sigma_freq
             if "sigma_freq" in raw_df.columns and "sig_freq" not in raw_df.columns:
                 raw_df["sig_freq"] = raw_df["sigma_freq"]
             elif "sig_freq" in raw_df.columns and "sigma_freq" not in raw_df.columns:
@@ -237,13 +264,12 @@ class IMSCalibrationGUI(QMainWindow):
 
             required = {"ion_name", "freq", "sig_freq"}
             if not required.issubset(raw_df.columns):
-                raise ValueError(f"CSV 必须包含列: ion_name, freq, sigma_freq (或 sig_freq)")
+                raise ValueError("CSV 必须包含列: ion_name, freq, sigma_freq (或 sig_freq)")
 
             db_info = self.db.query_ions(raw_df["ion_name"].astype(str).tolist(), allow_new=True)
-            # 按行合并（避免重复 ion_name 导致笛卡尔积）
             db_info = db_info.drop(columns=["ion_name"]).reset_index(drop=True)
             self.base_df = pd.concat([raw_df.reset_index(drop=True), db_info], axis=1)
-            self.result_df = None
+            self._reset_cache()
 
             self.edit_path.setText(path)
             self._populate_table()
@@ -288,11 +314,9 @@ class IMSCalibrationGUI(QMainWindow):
             self.table.setItem(row_idx, self.COL_IDX["me_lit_keV"], self._make_readonly_item(me_lit_str))
             self.table.setItem(row_idx, self.COL_IDX["sigma_me_lit_keV"], self._make_readonly_item(sig_me_lit_str))
 
-            # ref / fit 复选框（新核素不允许作为 ref）
             self.table.setItem(row_idx, self.COL_IDX["ref"], self._make_checkbox_item(False, enabled=not is_new))
             self.table.setItem(row_idx, self.COL_IDX["fit"], self._make_checkbox_item(False, enabled=True))
 
-            # 结果列初始置空
             for col_name in ["me_fit_keV", "sig_me_fit_keV", "diff_me_keV", "pull", "consist_lit_value"]:
                 self.table.setItem(row_idx, self.COL_IDX[col_name], self._make_readonly_item(""))
 
@@ -318,15 +342,15 @@ class IMSCalibrationGUI(QMainWindow):
 
         if col == col_ref:
             if ref_item.checkState() == Qt.Checked:
-                # 勾选 ref 时自动勾选 fit
                 fit_item.setCheckState(Qt.Checked)
         elif col == col_fit:
             if fit_item.checkState() == Qt.Unchecked and ref_item.checkState() == Qt.Checked:
-                # 取消 fit 时同步取消 ref
                 ref_item.setCheckState(Qt.Unchecked)
 
         self._update_row_color(row)
         self._updating_table = False
+        # 勾选状态变化后清空旧缓存，防止导出过期结果
+        self._reset_cache()
 
     def _update_row_color(self, row: int):
         is_ref = self.table.item(row, self.COL_IDX["ref"]).checkState() == Qt.Checked
@@ -344,98 +368,117 @@ class IMSCalibrationGUI(QMainWindow):
             if cell is not None:
                 cell.setBackground(color)
 
+    def _get_selected_rows(self):
+        ref_rows, fit_rows = [], []
+        for r in range(self.table.rowCount()):
+            if self.table.item(r, self.COL_IDX["ref"]).checkState() == Qt.Checked:
+                ref_rows.append(r)
+            if self.table.item(r, self.COL_IDX["fit"]).checkState() == Qt.Checked:
+                fit_rows.append(r)
+        return ref_rows, fit_rows
+
     # ==================== 核心拟合与绘图 ====================
+    def _execute_method(self, method: str):
+        """执行指定方法的拟合与预测，并写入缓存"""
+        if self.base_df is None:
+            raise RuntimeError("请先导入 CSV 文件。")
+
+        ref_rows, fit_rows = self._get_selected_rows()
+        ref_df = self.base_df.iloc[ref_rows].copy()
+        target_df = self.base_df.iloc[fit_rows].copy()
+
+        est_sys = self.chk_sys.isChecked()
+        pull_th = self.spin_pull.value()
+
+        if method == self.METHOD_CHEB:
+            deg = self.spin_deg.value()
+            if len(ref_rows) < deg + 2:
+                raise ValueError(
+                    f"Chebyshev (deg={deg}) 至少需要 {deg + 2} 个参考离子（当前仅勾选 {len(ref_rows)} 个）。"
+                )
+            cal = IMSMassCalibrator(db=None)
+            res = cal.fit(ref_df, deg=deg, estimate_sys_err=est_sys)
+            pred_df = cal.predict(target_df, include_sys_err=est_sys, pull_threshold=pull_th)
+            msg = (
+                f"[Chebyshev deg={res.deg}] Chi2/dof = {res.chi2:.3f}/{res.dof} "
+                f"(Reduced Chi2 = {res.reduced_chi2:.3f}) | sigma_sys = {res.sigma_sys_u:.3e} u/e"
+            )
+        else:
+            if len(ref_rows) < 3:
+                raise ValueError(
+                    f"(Bρ, C) 拟合至少需要 3 个参考离子（当前仅勾选 {len(ref_rows)} 个）。"
+                )
+            cal = BrhoCMassCalibrator(db=None)
+            res = cal.fit(ref_df, estimate_sys_err=est_sys)
+            pred_df = cal.predict(target_df, include_sys_err=est_sys, pull_threshold=pull_th)
+            msg = (
+                f"[(Bρ, C)] Bρ = {res.brho:.6f}±{res.sig_brho:.2e} T·m | "
+                f"C = {res.C:.5f}±{res.sig_C:.2e} m (corr={res.corr_brho_C:.5f}) | "
+                f"Chi2/dof = {res.chi2:.3f}/{res.dof} | sigma_sys = {res.sigma_sys_u:.3e} u/e"
+            )
+
+        pred_df = pred_df.set_index(target_df.index)
+        self.calibrators[method] = cal
+        self.pred_dfs[method] = pred_df
+        self.ref_rows_cache[method] = ref_rows
+        self.export_dfs[method] = self._build_export_df(ref_rows, fit_rows, pred_df)
+        self.status_msgs[method] = msg
+
     def run_calibration(self):
         if self.base_df is None:
             QMessageBox.warning(self, "提示", "请先导入 CSV 文件。")
             return
 
-        ref_rows = []
-        fit_rows = []
-        for r in range(self.table.rowCount()):
-            is_ref = self.table.item(r, self.COL_IDX["ref"]).checkState() == Qt.Checked
-            is_fit = self.table.item(r, self.COL_IDX["fit"]).checkState() == Qt.Checked
-            if is_ref:
-                ref_rows.append(r)
-            if is_fit:
-                fit_rows.append(r)
-
-        deg = self.spin_deg.value()
-        if len(ref_rows) < deg + 2:
-            QMessageBox.warning(
-                self, "参考离子不足",
-                f"当前阶数 deg={deg} 至少需要 {deg + 2} 个参考离子（当前仅勾选了 {len(ref_rows)} 个）。"
-            )
-            return
+        method = self._current_method_key()
+        method_label = "Chebyshev" if method == self.METHOD_CHEB else "(Bρ, C)"
 
         try:
-            self.status_bar.showMessage("正在执行切比雪夫多项式拟合与留一法验证，请稍候...")
+            self.status_bar.showMessage(f"正在执行 {method_label} 拟合与留一法验证，请稍候...")
             QApplication.processEvents()
 
-            ref_df = self.base_df.iloc[ref_rows].copy()
-            target_df = self.base_df.iloc[fit_rows].copy()
-
-            self.calibrator = IMSMassCalibrator(db=None)
-            res = self.calibrator.fit(
-                ref_df,
-                deg=deg,
-                estimate_sys_err=self.chk_sys.isChecked()
-            )
-            pred_df = self.calibrator.predict(
-                target_df,
-                include_sys_err=self.chk_sys.isChecked(),
-                pull_threshold=self.spin_pull.value()
-            )
-
-            # 更新表格中的结果列
-            self._updating_table = True
-            # 先清空所有结果列
-            for r in range(self.table.rowCount()):
-                for col_name in ["me_fit_keV", "sig_me_fit_keV", "diff_me_keV", "pull", "consist_lit_value"]:
-                    self.table.item(r, self.COL_IDX[col_name]).setText("")
-
-            # 写入已勾选 fit 的行
-            pred_df = pred_df.set_index(target_df.index)
-            for r, prow in pred_df.iterrows():
-                self.table.item(r, self.COL_IDX["me_fit_keV"]).setText(f"{prow['me_fit_kev']:.2f}")
-                self.table.item(r, self.COL_IDX["sig_me_fit_keV"]).setText(f"{prow['sig_me_fit_kev']:.2f}")
-                diff_str = f"{prow['diff_me_kev']:.2f}" if pd.notna(prow["diff_me_kev"]) else ""
-                pull_str = f"{prow['pull']:.3f}" if pd.notna(prow["pull"]) else ""
-                self.table.item(r, self.COL_IDX["diff_me_keV"]).setText(diff_str)
-                self.table.item(r, self.COL_IDX["pull"]).setText(pull_str)
-                self.table.item(r, self.COL_IDX["consist_lit_value"]).setText(str(bool(prow["consist_lit_value"])))
-            self._updating_table = False
-
-            # 记录用于导出的完整结果表
-            self.result_df = self._build_export_df(ref_rows, fit_rows, pred_df)
-
-            # 刷新左右两张图
-            self._update_plots(ref_rows, pred_df)
-
-            self.status_bar.showMessage(
-                f"拟合完成 | deg={res.deg} | Chi2/dof = {res.chi2:.3f}/{res.dof} "
-                f"(Reduced Chi2 = {res.reduced_chi2:.3f}) | sigma_sys = {res.sigma_sys_u:.3e} u/e"
-            )
+            self._execute_method(method)
+            self._fill_result_columns(self.pred_dfs[method])
+            self._update_plots(method)
+            self.status_bar.showMessage(self.status_msgs[method])
 
         except Exception as e:
             QMessageBox.critical(self, "拟合失败", str(e))
             self.status_bar.showMessage(f"拟合失败: {e}")
 
-    def _update_plots(self, ref_rows: list, pred_df: pd.DataFrame):
+    def _fill_result_columns(self, pred_df: pd.DataFrame):
+        self._updating_table = True
+        for r in range(self.table.rowCount()):
+            for col_name in ["me_fit_keV", "sig_me_fit_keV", "diff_me_keV", "pull", "consist_lit_value"]:
+                self.table.item(r, self.COL_IDX[col_name]).setText("")
+
+        for r, prow in pred_df.iterrows():
+            self.table.item(r, self.COL_IDX["me_fit_keV"]).setText(f"{prow['me_fit_kev']:.2f}")
+            self.table.item(r, self.COL_IDX["sig_me_fit_keV"]).setText(f"{prow['sig_me_fit_kev']:.2f}")
+            diff_str = f"{prow['diff_me_kev']:.2f}" if pd.notna(prow["diff_me_kev"]) else ""
+            pull_str = f"{prow['pull']:.3f}" if pd.notna(prow["pull"]) else ""
+            self.table.item(r, self.COL_IDX["diff_me_keV"]).setText(diff_str)
+            self.table.item(r, self.COL_IDX["pull"]).setText(pull_str)
+            self.table.item(r, self.COL_IDX["consist_lit_value"]).setText(str(bool(prow["consist_lit_value"])))
+        self._updating_table = False
+
+    def _update_plots(self, method: str):
+        cal = self.calibrators[method]
+        pred_df = self.pred_dfs[method]
+        ref_rows = self.ref_rows_cache[method]
+        method_label = "Chebyshev" if method == self.METHOD_CHEB else "(Bρ, C)"
+
         # 1. 左图：带留一法验证的参考核残差图
         self.ax_left.clear()
-        self.calibrator.plot_residuals(ax=self.ax_left, show_loocv=True)
+        cal.plot_residuals(ax=self.ax_left, show_loocv=True)
         self.canvas_left.draw()
 
-        # 2. 右图：最终输出结果图 (y=0, y=diff_me_keV, 灰色阴影=±sig_me_lit_keV)
+        # 2. 右图：最终输出结果图
         self.ax_right.clear()
         ax = self.ax_right
         ax.axhline(0.0, color="black", linestyle="--", linewidth=1.0, zorder=1)
 
-        # 仅绘制存在文献值的离子 (diff_me_kev 有效)
         valid_df = pred_df[pred_df["diff_me_kev"].notna()].copy()
         if not valid_df.empty:
-            # 灰色阴影表示 AME2020 文献误差 ±sig_me_lit_keV
             sorted_df = valid_df.sort_values("freq")
             f_arr = sorted_df["freq"].to_numpy(dtype=float)
             sig_lit = sorted_df["sig_me_lit_kev"].to_numpy(dtype=float)
@@ -460,7 +503,6 @@ class IMSCalibrationGUI(QMainWindow):
                     fmt="s", color="tab:red", capsize=4, label="Predicted ions", zorder=4
                 )
 
-            # 标注离子名称（参考蓝色，估计红色）
             for idx, row in valid_df.iterrows():
                 color = "tab:blue" if idx in ref_set else "tab:red"
                 ax.annotate(
@@ -472,7 +514,7 @@ class IMSCalibrationGUI(QMainWindow):
 
         ax.set_xlabel("Revolution Frequency f [Hz]")
         ax.set_ylabel("diff_me_keV (Fit - Lit) [keV]")
-        ax.set_title("Final Calibration Results vs AME2020")
+        ax.set_title(f"Final Calibration Results vs AME2020 [{method_label}]")
         ax.legend()
         ax.grid(True, linestyle=":", alpha=0.6)
         self.fig_right.tight_layout()
@@ -505,20 +547,66 @@ class IMSCalibrationGUI(QMainWindow):
             out.loc[r, "consist_lit_value"] = bool(prow["consist_lit_value"])
         return out
 
+    # ==================== 弹窗选择保存结果 ====================
     def save_csv(self):
-        if self.result_df is None:
-            QMessageBox.warning(self, "提示", "尚未生成拟合结果，请先点击“拟合”。")
+        if self.base_df is None:
+            QMessageBox.warning(self, "提示", "尚未导入数据。")
+            return
+
+        msg_box = QMessageBox(self)
+        msg_box.setWindowTitle("选择保存方式")
+        msg_box.setText("请选择要保存的质量刻度结果：")
+        msg_box.setInformativeText("若所选方法尚未计算，将按当前勾选的 ref/fit 自动计算后保存。")
+
+        btn_cheb = msg_box.addButton("仅保存 Chebyshev", QMessageBox.AcceptRole)
+        btn_brhoc = msg_box.addButton("仅保存 (Bρ, C)", QMessageBox.AcceptRole)
+        btn_both = msg_box.addButton("两种都保存", QMessageBox.AcceptRole)
+        btn_cancel = msg_box.addButton("取消", QMessageBox.RejectRole)
+
+        msg_box.exec_()
+        clicked = msg_box.clickedButton()
+        if clicked == btn_cancel or clicked is None:
+            return
+
+        if clicked == btn_cheb:
+            methods_to_save = [self.METHOD_CHEB]
+            default_name = "final_masses_cheb.csv"
+        elif clicked == btn_brhoc:
+            methods_to_save = [self.METHOD_BRHOC]
+            default_name = "final_masses_brhoC.csv"
+        else:
+            methods_to_save = [self.METHOD_CHEB, self.METHOD_BRHOC]
+            default_name = "final_masses.csv"
+
+        # 确保需要保存的方法均已计算完成
+        try:
+            for m in methods_to_save:
+                if self.export_dfs[m] is None:
+                    self._execute_method(m)
+        except Exception as e:
+            QMessageBox.critical(self, "自动补算失败", str(e))
+            self.status_bar.showMessage(f"保存前自动计算失败: {e}")
             return
 
         path, _ = QFileDialog.getSaveFileName(
-            self, "保存结果表格", "final_masses.csv", "CSV Files (*.csv);;All Files (*)"
+            self, "保存结果表格", default_name, "CSV Files (*.csv);;All Files (*)"
         )
         if not path:
             return
 
         try:
-            self.result_df.to_csv(path, index=False)
-            self.status_bar.showMessage(f"结果已保存至: {path}")
+            if len(methods_to_save) == 1:
+                m = methods_to_save[0]
+                self.export_dfs[m].to_csv(path, index=False)
+                self.status_bar.showMessage(f"结果已保存至: {path}")
+            else:
+                base, ext = os.path.splitext(path)
+                ext = ext if ext else ".csv"
+                path_cheb = f"{base}_cheb{ext}"
+                path_brhoc = f"{base}_brhoC{ext}"
+                self.export_dfs[self.METHOD_CHEB].to_csv(path_cheb, index=False)
+                self.export_dfs[self.METHOD_BRHOC].to_csv(path_brhoc, index=False)
+                self.status_bar.showMessage(f"已同时保存: {path_cheb} 与 {path_brhoc}")
         except Exception as e:
             QMessageBox.critical(self, "保存失败", str(e))
             self.status_bar.showMessage(f"保存失败: {e}")

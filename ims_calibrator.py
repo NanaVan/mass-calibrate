@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from numpy.polynomial import Chebyshev, chebyshev as cheb
-from scipy.optimize import brentq
+from scipy.optimize import brentq, least_squares
 
 # 物理常数 (CODATA / AME2020)
 ME_U = 5.485799090441e-4       # 电子质量 (u)
@@ -17,6 +17,10 @@ KEV_TO_U = 1.07354410083e-6    # 1 keV 对应的 u
 U_TO_KEV = 1.0 / KEV_TO_U      # 1 u 对应的 keV (≈ 931494.10372)
 M_E_KEV = ME_U * U_TO_KEV      # 电子质量 (keV)
 
+C_LIGHT = 299792458.0                # 光速 (m/s, 精确值)
+U_TO_KG = 1.66053906892e-27          # 原子质量单位 (kg)
+E_CHARGE = 1.602176634e-19           # 元电荷 (C, 精确值)
+U_OVER_E_SI = U_TO_KG / E_CHARGE     # 1 u/e 对应的 kg/C (即 T·m·s/m)
 
 @dataclass
 class FitResult:
@@ -477,4 +481,323 @@ class IMSMassCalibrator:
         ax.legend()
         ax.grid(True, linestyle=":", alpha=0.6)
         fig.tight_layout()
+        return fig
+
+@dataclass
+class BrhoCFitResult:
+    brho: float                 # 平均磁刚度 (T·m)
+    sig_brho: float             # Bρ 误差 (T·m)
+    C: float                    # 平均轨道周长 (m)
+    sig_C: float                # C 误差 (m)
+    corr_brho_C: float          # Bρ 与 C 的相关系数
+    cov: np.ndarray             # 2x2 协方差矩阵 [[var_Brho, cov], [cov, var_C]]
+    chi2: float
+    dof: int
+    reduced_chi2: float
+    sigma_sys_u: float          # 系统误差 (u/e)
+    ref_df: pd.DataFrame        # 含残差的参考核表
+
+
+class BrhoCMassCalibrator:
+    """
+    基于平均 (Bρ, C) 物理关系的储存环质量刻度器（用于与多项式刻度交叉检验）。
+    模型: m/q = (Bρ / K) * sqrt(1 / (C^2 * f^2) - 1 / c^2)
+    """
+
+    def __init__(self, db=None):
+        self.db = db
+        self.result: Optional[BrhoCFitResult] = None
+
+    @staticmethod
+    def _model_and_derivs(f: np.ndarray, brho: float, C: float):
+        """计算 m/q (u/e) 及其对 Bρ, C, f 的解析偏导数"""
+        inv_v2 = 1.0 / ((C * f) ** 2)
+        term = inv_v2 - 1.0 / (C_LIGHT ** 2)
+        if np.any(term <= 0):
+            raise ValueError("出现超光速非物理区域 (C * f >= c)，请检查频率或轨道周长。")
+
+        S = np.sqrt(term)
+        mq = (brho / U_OVER_E_SI) * S
+        dmq_dbrho = S / U_OVER_E_SI
+        dmq_dC = -(brho / U_OVER_E_SI) / (S * (C ** 3) * (f ** 2))
+        dmq_df = -(brho / U_OVER_E_SI) / (S * (C ** 2) * (f ** 3))
+        return mq, dmq_dbrho, dmq_dC, dmq_df
+
+    @staticmethod
+    def _initial_guess(f: np.ndarray, mq_lit: np.ndarray):
+        """
+        利用 1/f^2 = (C/Bρ)^2 * (m/q * K)^2 + C^2/c^2 的线性关系自动求初值。
+        """
+        X = (mq_lit * U_OVER_E_SI) ** 2
+        Y = 1.0 / (f ** 2)
+        slope, intercept = np.polyfit(X, Y, 1)
+
+        f_max = np.max(f)
+        if slope > 0 and intercept > 0:
+            C0 = C_LIGHT * np.sqrt(intercept)
+            brho0 = C0 / np.sqrt(slope)
+            # 防止初值落入 C*f >= c 边界
+            if C0 * f_max < 0.999 * C_LIGHT:
+                return float(brho0), float(C0)
+
+        # 极端噪声/窄窗下的安全回退初值（假设 beta ~ 0.7）
+        beta0 = 0.7
+        gamma0 = 1.0 / np.sqrt(1.0 - beta0 ** 2)
+        C0 = beta0 * C_LIGHT / np.mean(f)
+        brho0 = np.mean(mq_lit) * U_OVER_E_SI * gamma0 * beta0 * C_LIGHT
+        return float(brho0), float(C0)
+
+    def _fit_once(
+        self,
+        f: np.ndarray,
+        sig_f: np.ndarray,
+        mq_lit: np.ndarray,
+        sig_mq_lit: np.ndarray,
+        sigma_sys_u: float = 0.0,
+        max_iter: int = 8,
+    ):
+        """执行一次迭代有效方差加权非线性最小二乘拟合"""
+        brho, C = self._initial_guess(f, mq_lit)
+        c_upper = (C_LIGHT / np.max(f)) * (1.0 - 1e-7)
+
+        # 先估算初始有效误差
+        _, _, _, dmq_df = self._model_and_derivs(f, brho, C)
+        sig_eff = np.sqrt(sig_mq_lit ** 2 + (dmq_df * sig_f) ** 2 + sigma_sys_u ** 2)
+
+        cov = None
+        for _ in range(max_iter):
+            def residuals(params):
+                b, c_len = params
+                mq_pred, _, _, _ = self._model_and_derivs(f, b, c_len)
+                return (mq_pred - mq_lit) / sig_eff
+
+            def jacobian(params):
+                b, c_len = params
+                _, d_b, d_c, _ = self._model_and_derivs(f, b, c_len)
+                return np.column_stack([d_b / sig_eff, d_c / sig_eff])
+
+            opt = least_squares(
+                residuals,
+                x0=[brho, C],
+                jac=jacobian,
+                bounds=([1e-4, 1.0], [np.inf, c_upper]),
+                method="trf",
+                ftol=1e-14,
+                xtol=1e-14,
+                gtol=1e-14,
+            )
+            brho_new, C_new = float(opt.x[0]), float(opt.x[1])
+            _, _, _, dmq_df = self._model_and_derivs(f, brho_new, C_new)
+            sig_eff = np.sqrt(sig_mq_lit ** 2 + (dmq_df * sig_f) ** 2 + sigma_sys_u ** 2)
+
+            # 参数收敛判断
+            if abs(brho_new - brho) / brho < 1e-12 and abs(C_new - C) / C < 1e-12:
+                brho, C = brho_new, C_new
+                J = jacobian([brho, C])
+                cov = np.linalg.inv(J.T @ J)
+                break
+            brho, C = brho_new, C_new
+        else:
+            J = jacobian([brho, C])
+            cov = np.linalg.inv(J.T @ J)
+
+        mq_fit, _, _, _ = self._model_and_derivs(f, brho, C)
+        chi2 = float(np.sum(((mq_fit - mq_lit) / sig_eff) ** 2))
+        return brho, C, cov, chi2, sig_eff, mq_fit
+
+    def fit(self, ref_input: pd.DataFrame, estimate_sys_err: bool = True) -> BrhoCFitResult:
+        """拟合参考离子，求解平均 (Bρ, C) 及其协方差矩阵"""
+        df = ref_input.copy()
+        if self.db is not None and "m_over_q_lit" not in df.columns:
+            db_info = self.db.query_ions(df["ion_name"].tolist(), allow_new=False)
+            df = df.merge(db_info, on="ion_name", how="left")
+
+        n = len(df)
+        dof = n - 2
+        if dof <= 0:
+            raise ValueError(f"(Bρ, C) 拟合至少需要 3 个参考离子（当前仅 {n} 个）。")
+
+        f = df["freq"].to_numpy(dtype=float)
+        sig_f = df["sig_freq"].to_numpy(dtype=float)
+        mq_lit = df["m_over_q_lit"].to_numpy(dtype=float)
+        sig_mq_lit = df["sig_m_over_q_lit"].to_numpy(dtype=float)
+
+        brho, C, cov, chi2, sig_eff, mq_fit = self._fit_once(f, sig_f, mq_lit, sig_mq_lit, 0.0)
+        sigma_sys_u = 0.0
+
+        # 与多项式刻度一致：仅当 chi2/dof > 1 时估算系统误差使 reduced_chi2 = 1
+        if estimate_sys_err and (chi2 / dof) > 1.0:
+            def obj(s_sys):
+                _, _, _, c2, _, _ = self._fit_once(f, sig_f, mq_lit, sig_mq_lit, s_sys)
+                return c2 / dof - 1.0
+
+            upper = max(np.std(mq_fit - mq_lit) * 5.0, 1e-4)
+            while obj(upper) > 0:
+                upper *= 2.0
+            sigma_sys_u = float(brentq(obj, 0.0, upper, xtol=1e-12))
+            brho, C, cov, chi2, sig_eff, mq_fit = self._fit_once(
+                f, sig_f, mq_lit, sig_mq_lit, sigma_sys_u
+            )
+
+        sig_brho = float(np.sqrt(cov[0, 0]))
+        sig_C = float(np.sqrt(cov[1, 1]))
+        corr = float(cov[0, 1] / (sig_brho * sig_C))
+
+        # 记录参考核拟合残差 (keV)
+        q = df["q"].to_numpy(dtype=float)
+        df["m_over_q_fit"] = mq_fit
+        df["res_kev"] = (mq_fit - mq_lit) * q * U_TO_KEV
+        df["sig_eff_kev"] = sig_eff * q * U_TO_KEV
+
+        self.result = BrhoCFitResult(
+            brho=brho,
+            sig_brho=sig_brho,
+            C=C,
+            sig_C=sig_C,
+            corr_brho_C=corr,
+            cov=cov,
+            chi2=chi2,
+            dof=dof,
+            reduced_chi2=chi2 / dof,
+            sigma_sys_u=sigma_sys_u,
+            ref_df=df,
+        )
+        return self.result
+
+    def predict(
+        self,
+        ions_input: pd.DataFrame,
+        output_csv: Optional[str] = None,
+        include_sys_err: bool = True,
+        pull_threshold: float = 2.0,
+    ) -> pd.DataFrame:
+        """利用拟合得到的 (Bρ, C) 及完整协方差矩阵预测目标离子质量与误差"""
+        if self.result is None:
+            raise RuntimeError("请先调用 fit() 完成拟合。")
+
+        df = ions_input.copy()
+        if self.db is not None and "A" not in df.columns:
+            db_info = self.db.query_ions(df["ion_name"].tolist(), allow_new=True)
+            df = df.merge(db_info, on="ion_name", how="left")
+
+        res = self.result
+        f = df["freq"].to_numpy(dtype=float)
+        sig_f = df["sig_freq"].to_numpy(dtype=float)
+
+        mq_fit, d_b, d_c, d_f = self._model_and_derivs(f, res.brho, res.C)
+
+        # 完整协方差传递（包含 2 * d_b * d_c * Cov(Bρ, C) 交叉项）
+        G = np.column_stack([d_b, d_c])
+        var_param = np.einsum("ij,jk,ik->i", G, res.cov, G)
+        var_f = (d_f * sig_f) ** 2
+        var_sys = (res.sigma_sys_u ** 2) if include_sys_err else 0.0
+        sig_mq_fit = np.sqrt(np.maximum(var_param, 0.0) + var_f + var_sys)
+
+        df["m_over_q_fit"] = mq_fit
+        df["sig_m_over_q_fit"] = sig_mq_fit
+
+        # 转换为中性原子过剩质量 ME (keV)
+        q = df["q"].to_numpy(dtype=float)
+        A = df["A"].to_numpy(dtype=float)
+        be_removed = df["be_removed_kev"].to_numpy(dtype=float)
+
+        m_ion_kev = mq_fit * q * U_TO_KEV
+        m_atom_kev = m_ion_kev + q * M_E_KEV - be_removed
+        me_fit_kev = m_atom_kev - A * U_TO_KEV
+        sig_me_fit_kev = sig_mq_fit * q * U_TO_KEV
+
+        df["me_fit_kev"] = me_fit_kev
+        df["sig_me_fit_kev"] = sig_me_fit_kev
+
+        # 与 AME 文献值对比
+        me_lit = df["me_lit_kev"].to_numpy(dtype=float)
+        sig_me_lit = df["sig_me_lit_kev"].to_numpy(dtype=float)
+
+        diff_me = me_fit_kev - me_lit
+        tot_sig = np.sqrt(sig_me_fit_kev ** 2 + sig_me_lit ** 2)
+        pull = np.where(np.isfinite(diff_me) & (tot_sig > 0), diff_me / tot_sig, np.nan)
+        consist = np.where(
+            (df["source"] != "new") & np.isfinite(pull),
+            np.abs(pull) <= pull_threshold,
+            False,
+        )
+
+        df["diff_me_kev"] = diff_me
+        df["pull"] = pull
+        df["consist_lit_value"] = consist
+
+        if "std_ion_name" in df.columns:
+            df["ion_name"] = df["std_ion_name"]
+            df = df.drop(columns=["std_ion_name"])
+
+        if output_csv:
+            df.to_csv(output_csv, index=False)
+
+        return df
+
+    def leave_one_out_check(self) -> pd.DataFrame:
+        """留一法交叉验证（LOOCV）"""
+        if self.result is None:
+            raise RuntimeError("请先调用 fit() 完成拟合。")
+
+        ref_df = self.result.ref_df.reset_index(drop=True)
+        records = []
+        for i in range(len(ref_df)):
+            train_df = ref_df.drop(index=i)
+            test_df = ref_df.iloc[[i]]
+            sub_cal = BrhoCMassCalibrator(db=None)
+            sub_cal.fit(train_df, estimate_sys_err=False)
+            pred = sub_cal.predict(test_df, include_sys_err=False)
+            records.append({
+                "ion_name": pred["ion_name"].iloc[0],
+                "freq": pred["freq"].iloc[0],
+                "loocv_diff_kev": pred["diff_me_kev"].iloc[0],
+                "loocv_sig_kev": pred["sig_me_fit_kev"].iloc[0],
+                "loocv_pull": pred["pull"].iloc[0],
+            })
+        return pd.DataFrame(records)
+
+    def plot_residuals(self, ax=None, show_loocv: bool = True):
+        """绘制参考核残差及 LOOCV 验证图（兼容 GUI 嵌入）"""
+        if self.result is None:
+            raise RuntimeError("请先调用 fit() 完成拟合。")
+
+        created_fig = ax is None
+        if created_fig:
+            fig, ax = plt.subplots(figsize=(7, 4.5))
+        else:
+            fig = ax.figure
+
+        res = self.result
+        df = res.ref_df
+        ax.axhline(0.0, color="black", linestyle="--", linewidth=1.0)
+        ax.errorbar(
+            df["freq"], df["res_kev"], yerr=df["sig_eff_kev"],
+            fmt="o", color="tab:blue", capsize=4, label="Fit residual"
+        )
+
+        if show_loocv and len(df) >= 4:
+            loo = self.leave_one_out_check()
+            ax.errorbar(
+                loo["freq"], loo["loocv_diff_kev"], yerr=loo["loocv_sig_kev"],
+                fmt="s", color="tab:orange", capsize=3, alpha=0.85, label="LOOCV"
+            )
+
+        name_col = "std_ion_name" if "std_ion_name" in df.columns else "ion_name"
+        for _, row in df.iterrows():
+            ax.annotate(
+                row[name_col], (row["freq"], row["res_kev"]),
+                textcoords="offset points", xytext=(0, 8), ha="center", fontsize=8
+            )
+
+        ax.set_xlabel("Revolution Frequency f [Hz]")
+        ax.set_ylabel("Residual (Fit - Lit) [keV]")
+        ax.set_title(
+            f"(Bρ, C) Fit | Bρ={res.brho:.6f} T·m, C={res.C:.5f} m | "
+            f"χ²/dof={res.chi2:.2f}/{res.dof}, σ_sys={res.sigma_sys_u:.2e} u/e"
+        )
+        ax.legend()
+        ax.grid(True, linestyle=":", alpha=0.6)
+        if created_fig:
+            fig.tight_layout()
         return fig

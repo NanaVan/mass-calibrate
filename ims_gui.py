@@ -466,6 +466,7 @@ class IMSCalibrationGUI(QMainWindow):
         pred_df = self.pred_dfs[method]
         ref_rows = self.ref_rows_cache[method]
         method_label = "Chebyshev" if method == self.METHOD_CHEB else "(Bρ, C)"
+        n_params = (cal.result.deg + 1) if method == self.METHOD_CHEB else 2
 
         # 1. 左图：带留一法验证的参考核残差图
         self.ax_left.clear()
@@ -477,7 +478,8 @@ class IMSCalibrationGUI(QMainWindow):
         ax = self.ax_right
         ax.axhline(0.0, color="black", linestyle="--", linewidth=1.0, zorder=1)
 
-        valid_df = pred_df[pred_df["diff_me_kev"].notna()].copy()
+        valid_df = pred_df[pred_df["pull"].notna()].copy()
+        title_line2 = ""
         if not valid_df.empty:
             sorted_df = valid_df.sort_values("freq")
             f_arr = sorted_df["freq"].to_numpy(dtype=float)
@@ -512,13 +514,31 @@ class IMSCalibrationGUI(QMainWindow):
                     ha="center", fontsize=8, color=color, fontweight="bold"
                 )
 
+            # 计算所有有效 fit 离子的 chi2（基于 pull）以及纯预测离子的 chi2
+            n_all = len(valid_df)
+            chi2_all = float(np.sum(valid_df["pull"] ** 2))
+            dof_all = n_all - n_params
+            if dof_all > 0:
+                stat_all = f"All fit: χ²/dof = {chi2_all:.2f}/{dof_all} ({chi2_all / dof_all:.2f})"
+            else:
+                stat_all = f"All fit (N={n_all}): χ² = {chi2_all:.2f}"
+
+            if not est_part.empty:
+                n_est = len(est_part)
+                chi2_est = float(np.sum(est_part["pull"] ** 2))
+                stat_est = f" | Pred only: χ²/N = {chi2_est:.2f}/{n_est} ({chi2_est / n_est:.2f})"
+            else:
+                stat_est = ""
+
+            title_line2 = f"\n{stat_all}{stat_est}"
+
         ax.set_xlabel("Revolution Frequency f [Hz]")
         ax.set_ylabel("diff_me_keV (Fit - Lit) [keV]")
-        ax.set_title(f"Final Calibration Results vs AME2020 [{method_label}]")
+        ax.set_title(f"Final Calibration Results vs AME2020 [{method_label}]{title_line2}", fontsize=10)
         ax.legend()
         ax.grid(True, linestyle=":", alpha=0.6)
         self.fig_right.tight_layout()
-        self.canvas_right.draw()
+        self.canvas_right.draw() 
 
     def _build_export_df(self, ref_rows: list, fit_rows: list, pred_df: pd.DataFrame) -> pd.DataFrame:
         ref_set = set(ref_rows)

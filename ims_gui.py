@@ -36,7 +36,18 @@ class IMSCalibrationGUI(QMainWindow):
         "ref",
         "fit",
         "me_fit_keV",
-        "sig_me_fit_keV",
+        "sig_me_stat_keV",
+        "sig_me_sys_keV",
+        "sig_me_tot_keV",
+        "diff_me_keV",
+        "pull",
+        "consist_lit_value",
+    ]
+    RESULT_COLS = [
+        "me_fit_keV",
+        "sig_me_stat_keV",
+        "sig_me_sys_keV",
+        "sig_me_tot_keV",
         "diff_me_keV",
         "pull",
         "consist_lit_value",
@@ -53,16 +64,14 @@ class IMSCalibrationGUI(QMainWindow):
     def __init__(self, db_path: str = "ionic_data.db"):
         super().__init__()
         self.setWindowTitle("IMS Mass Calibration Tool (PyQt5)")
-        self.resize(1500, 920)
+        self.resize(1580, 920)
 
         self.db_path = db_path
         self.db = IonDatabase(self.db_path) if os.path.exists(self.db_path) else None
         self.base_df = None
         self._updating_table = False
 
-        # 按方法缓存计算结果，便于切换查看和双结果导出
         self._reset_cache()
-
         self._init_ui()
         self._check_db_status()
 
@@ -91,7 +100,7 @@ class IMSCalibrationGUI(QMainWindow):
 
         # 左图：参考离子残差 + LOOCV
         left_box = QVBoxLayout()
-        self.fig_left = Figure(figsize=(6.5, 4.2), dpi=100)
+        self.fig_left = Figure(figsize=(6.5, 4.3), dpi=100)
         self.ax_left = self.fig_left.add_subplot(111)
         self.canvas_left = FigureCanvas(self.fig_left)
         self.toolbar_left = NavigationToolbar(self.canvas_left, self)
@@ -100,7 +109,7 @@ class IMSCalibrationGUI(QMainWindow):
 
         # 右图：最终预测偏差图 (diff_me_keV vs freq + AME 灰色阴影)
         right_box = QVBoxLayout()
-        self.fig_right = Figure(figsize=(6.5, 4.2), dpi=100)
+        self.fig_right = Figure(figsize=(6.5, 4.3), dpi=100)
         self.ax_right = self.fig_right.add_subplot(111)
         self.canvas_right = FigureCanvas(self.fig_right)
         self.toolbar_right = NavigationToolbar(self.canvas_right, self)
@@ -136,7 +145,6 @@ class IMSCalibrationGUI(QMainWindow):
         ctrl_layout.addWidget(self.edit_path, 2)
         ctrl_layout.addWidget(self.btn_db)
 
-        # 方法选择下拉框
         ctrl_layout.addWidget(QLabel("方法:"))
         self.combo_method = QComboBox()
         self.combo_method.addItems(["Chebyshev", "(Bρ, C)"])
@@ -147,6 +155,7 @@ class IMSCalibrationGUI(QMainWindow):
         self.spin_deg = QSpinBox()
         self.spin_deg.setRange(1, 6)
         self.spin_deg.setValue(3)
+        self.spin_deg.valueChanged.connect(self._reset_cache)
         ctrl_layout.addWidget(self.spin_deg)
 
         ctrl_layout.addWidget(QLabel("Pull阈值:"))
@@ -154,10 +163,12 @@ class IMSCalibrationGUI(QMainWindow):
         self.spin_pull.setRange(0.5, 10.0)
         self.spin_pull.setSingleStep(0.5)
         self.spin_pull.setValue(2.0)
+        self.spin_pull.valueChanged.connect(self._reset_cache)
         ctrl_layout.addWidget(self.spin_pull)
 
         self.chk_sys = QCheckBox("评估系统误差")
         self.chk_sys.setChecked(True)
+        self.chk_sys.stateChanged.connect(self._reset_cache)
         ctrl_layout.addWidget(self.chk_sys)
 
         self.btn_fit = QPushButton("拟合")
@@ -180,7 +191,7 @@ class IMSCalibrationGUI(QMainWindow):
         bottom_layout.addWidget(self.table)
 
         splitter.addWidget(bottom_widget)
-        splitter.setSizes([450, 400])
+        splitter.setSizes([460, 390])
 
         # ==================== 底部状态栏 ====================
         self.status_bar = self.statusBar()
@@ -195,7 +206,6 @@ class IMSCalibrationGUI(QMainWindow):
         method = self._current_method_key()
         self.spin_deg.setEnabled(method == self.METHOD_CHEB)
 
-        # 若切换的方法已有缓存结果，直接刷新界面展示
         if self.pred_dfs[method] is not None:
             self._fill_result_columns(self.pred_dfs[method])
             self._update_plots(method)
@@ -317,7 +327,7 @@ class IMSCalibrationGUI(QMainWindow):
             self.table.setItem(row_idx, self.COL_IDX["ref"], self._make_checkbox_item(False, enabled=not is_new))
             self.table.setItem(row_idx, self.COL_IDX["fit"], self._make_checkbox_item(False, enabled=True))
 
-            for col_name in ["me_fit_keV", "sig_me_fit_keV", "diff_me_keV", "pull", "consist_lit_value"]:
+            for col_name in self.RESULT_COLS:
                 self.table.setItem(row_idx, self.COL_IDX[col_name], self._make_readonly_item(""))
 
             self._update_row_color(row_idx)
@@ -349,7 +359,6 @@ class IMSCalibrationGUI(QMainWindow):
 
         self._update_row_color(row)
         self._updating_table = False
-        # 勾选状态变化后清空旧缓存，防止导出过期结果
         self._reset_cache()
 
     def _update_row_color(self, row: int):
@@ -379,7 +388,6 @@ class IMSCalibrationGUI(QMainWindow):
 
     # ==================== 核心拟合与绘图 ====================
     def _execute_method(self, method: str):
-        """执行指定方法的拟合与预测，并写入缓存"""
         if self.base_df is None:
             raise RuntimeError("请先导入 CSV 文件。")
 
@@ -400,8 +408,8 @@ class IMSCalibrationGUI(QMainWindow):
             res = cal.fit(ref_df, deg=deg, estimate_sys_err=est_sys)
             pred_df = cal.predict(target_df, include_sys_err=est_sys, pull_threshold=pull_th)
             msg = (
-                f"[Chebyshev deg={res.deg}] Chi2/dof = {res.chi2:.3f}/{res.dof} "
-                f"(Reduced Chi2 = {res.reduced_chi2:.3f}) | sigma_sys = {res.sigma_sys_u:.3e} u/e"
+                f"[Chebyshev deg={res.deg}] Chi2_raw/dof = {res.chi2_raw:.2f}/{res.dof} "
+                f"({res.reduced_chi2_raw:.2f}) | sigma_sys = {res.sigma_sys_u:.3e} u/e"
             )
         else:
             if len(ref_rows) < 3:
@@ -414,7 +422,8 @@ class IMSCalibrationGUI(QMainWindow):
             msg = (
                 f"[(Bρ, C)] Bρ = {res.brho:.6f}±{res.sig_brho:.2e} T·m | "
                 f"C = {res.C:.5f}±{res.sig_C:.2e} m (corr={res.corr_brho_C:.5f}) | "
-                f"Chi2/dof = {res.chi2:.3f}/{res.dof} | sigma_sys = {res.sigma_sys_u:.3e} u/e"
+                f"Chi2_raw/dof = {res.chi2_raw:.2f}/{res.dof} ({res.reduced_chi2_raw:.2f}) | "
+                f"sigma_sys = {res.sigma_sys_u:.3e} u/e"
             )
 
         pred_df = pred_df.set_index(target_df.index)
@@ -448,12 +457,14 @@ class IMSCalibrationGUI(QMainWindow):
     def _fill_result_columns(self, pred_df: pd.DataFrame):
         self._updating_table = True
         for r in range(self.table.rowCount()):
-            for col_name in ["me_fit_keV", "sig_me_fit_keV", "diff_me_keV", "pull", "consist_lit_value"]:
+            for col_name in self.RESULT_COLS:
                 self.table.item(r, self.COL_IDX[col_name]).setText("")
 
         for r, prow in pred_df.iterrows():
             self.table.item(r, self.COL_IDX["me_fit_keV"]).setText(f"{prow['me_fit_kev']:.2f}")
-            self.table.item(r, self.COL_IDX["sig_me_fit_keV"]).setText(f"{prow['sig_me_fit_kev']:.2f}")
+            self.table.item(r, self.COL_IDX["sig_me_stat_keV"]).setText(f"{prow['sig_me_stat_kev']:.2f}")
+            self.table.item(r, self.COL_IDX["sig_me_sys_keV"]).setText(f"{prow['sig_me_sys_kev']:.2f}")
+            self.table.item(r, self.COL_IDX["sig_me_tot_keV"]).setText(f"{prow['sig_me_tot_kev']:.2f}")
             diff_str = f"{prow['diff_me_kev']:.2f}" if pd.notna(prow["diff_me_kev"]) else ""
             pull_str = f"{prow['pull']:.3f}" if pd.notna(prow["pull"]) else ""
             self.table.item(r, self.COL_IDX["diff_me_keV"]).setText(diff_str)
@@ -467,19 +478,22 @@ class IMSCalibrationGUI(QMainWindow):
         ref_rows = self.ref_rows_cache[method]
         method_label = "Chebyshev" if method == self.METHOD_CHEB else "(Bρ, C)"
         n_params = (cal.result.deg + 1) if method == self.METHOD_CHEB else 2
+        sigma_sys_u = cal.result.sigma_sys_u if self.chk_sys.isChecked() else 0.0
 
-        # 1. 左图：带留一法验证的参考核残差图
+        # 1. 左图：带留一法验证的参考核残差图（χ²_raw/dof，误差棒不含 σ_sys）
         self.ax_left.clear()
         cal.plot_residuals(ax=self.ax_left, show_loocv=True)
+        self.fig_left.tight_layout()
         self.canvas_left.draw()
 
-        # 2. 右图：最终输出结果图
+        # 2. 右图：最终输出结果图（误差棒仅画统计+传递误差，标题分两行展示 stat / tot 两种约化卡方）
         self.ax_right.clear()
         ax = self.ax_right
         ax.axhline(0.0, color="black", linestyle="--", linewidth=1.0, zorder=1)
 
         valid_df = pred_df[pred_df["pull"].notna()].copy()
-        title_line2 = ""
+        title_lines = [f"Final Calibration Results vs AME2020 [{method_label}]"]
+
         if not valid_df.empty:
             sorted_df = valid_df.sort_values("freq")
             f_arr = sorted_df["freq"].to_numpy(dtype=float)
@@ -496,13 +510,13 @@ class IMSCalibrationGUI(QMainWindow):
 
             if not ref_part.empty:
                 ax.errorbar(
-                    ref_part["freq"], ref_part["diff_me_kev"], yerr=ref_part["sig_me_fit_kev"],
-                    fmt="o", color="tab:blue", capsize=4, label="Reference ions", zorder=3
+                    ref_part["freq"], ref_part["diff_me_kev"], yerr=ref_part["sig_me_stat_kev"],
+                    fmt="o", color="tab:blue", capsize=4, label="Reference ions (stat+prop)", zorder=3
                 )
             if not est_part.empty:
                 ax.errorbar(
-                    est_part["freq"], est_part["diff_me_kev"], yerr=est_part["sig_me_fit_kev"],
-                    fmt="s", color="tab:red", capsize=4, label="Predicted ions", zorder=4
+                    est_part["freq"], est_part["diff_me_kev"], yerr=est_part["sig_me_stat_kev"],
+                    fmt="s", color="tab:red", capsize=4, label="Predicted ions (stat+prop)", zorder=4
                 )
 
             for idx, row in valid_df.iterrows():
@@ -514,31 +528,68 @@ class IMSCalibrationGUI(QMainWindow):
                     ha="center", fontsize=8, color=color, fontweight="bold"
                 )
 
-            # 计算所有有效 fit 离子的 chi2（基于 pull）以及纯预测离子的 chi2
-            n_all = len(valid_df)
-            chi2_all = float(np.sum(valid_df["pull"] ** 2))
-            dof_all = n_all - n_params
-            if dof_all > 0:
-                stat_all = f"All fit: χ²/dof = {chi2_all:.2f}/{dof_all} ({chi2_all / dof_all:.2f})"
+            # 右图左上角文本框标注系统误差
+            if sigma_sys_u > 0:
+                sys_vals = valid_df["sig_me_sys_kev"].to_numpy(dtype=float)
+                vmin, vmax = float(np.min(sys_vals)), float(np.max(sys_vals))
+                sys_kev_str = f"~{0.5 * (vmin + vmax):.1f} keV" if (vmax - vmin < 0.1) else f"{vmin:.1f}–{vmax:.1f} keV"
+                info_txt = f"σ_sys = {sigma_sys_u:.3e} u/e ({sys_kev_str})\n(not included in error bars)"
             else:
-                stat_all = f"All fit (N={n_all}): χ² = {chi2_all:.2f}"
+                info_txt = "σ_sys = 0"
+            ax.text(
+                0.02, 0.96, info_txt, transform=ax.transAxes,
+                va="top", ha="left", fontsize=8.5,
+                bbox=dict(boxstyle="round,pad=0.3", facecolor="white", edgecolor="gray", alpha=0.85),
+            )
 
+            # 计算 All fit 的 stat 与 tot 两种约化卡方
+            n_all = len(valid_df)
+            chi2_all_stat = float(np.sum(valid_df["pull_stat"] ** 2))
+            chi2_all_tot = float(np.sum(valid_df["pull"] ** 2))
+            dof_all = n_all - n_params
+
+            if sigma_sys_u > 0:
+                if dof_all > 0:
+                    title_lines.append(
+                        f"All fit (dof={dof_all}): "
+                        f"χ²_ν(stat) = {chi2_all_stat / dof_all:.2f} ({chi2_all_stat:.2f}/{dof_all}) | "
+                        f"χ²_ν(tot) = {chi2_all_tot / dof_all:.2f} ({chi2_all_tot:.2f}/{dof_all})"
+                    )
+                else:
+                    title_lines.append(
+                        f"All fit (N={n_all}): χ²(stat) = {chi2_all_stat:.2f} | χ²(tot) = {chi2_all_tot:.2f}"
+                    )
+            else:
+                if dof_all > 0:
+                    title_lines.append(
+                        f"All fit (dof={dof_all}): χ²_ν = {chi2_all_tot / dof_all:.2f} ({chi2_all_tot:.2f}/{dof_all})"
+                    )
+                else:
+                    title_lines.append(f"All fit (N={n_all}): χ² = {chi2_all_tot:.2f}")
+
+            # 换行给出 Pred only 的 stat 与 tot 两种约化卡方
             if not est_part.empty:
                 n_est = len(est_part)
-                chi2_est = float(np.sum(est_part["pull"] ** 2))
-                stat_est = f" | Pred only: χ²/N = {chi2_est:.2f}/{n_est} ({chi2_est / n_est:.2f})"
-            else:
-                stat_est = ""
-
-            title_line2 = f"\n{stat_all}{stat_est}"
+                chi2_est_stat = float(np.sum(est_part["pull_stat"] ** 2))
+                chi2_est_tot = float(np.sum(est_part["pull"] ** 2))
+                if sigma_sys_u > 0:
+                    title_lines.append(
+                        f"Pred only (N={n_est}): "
+                        f"χ²_ν(stat) = {chi2_est_stat / n_est:.2f} ({chi2_est_stat:.2f}/{n_est}) | "
+                        f"χ²_ν(tot) = {chi2_est_tot / n_est:.2f} ({chi2_est_tot:.2f}/{n_est})"
+                    )
+                else:
+                    title_lines.append(
+                        f"Pred only (N={n_est}): χ²_ν = {chi2_est_tot / n_est:.2f} ({chi2_est_tot:.2f}/{n_est})"
+                    )
 
         ax.set_xlabel("Revolution Frequency f [Hz]")
         ax.set_ylabel("diff_me_keV (Fit - Lit) [keV]")
-        ax.set_title(f"Final Calibration Results vs AME2020 [{method_label}]{title_line2}", fontsize=10)
-        ax.legend()
+        ax.set_title("\n".join(title_lines), fontsize=9.5)
+        ax.legend(loc="best")
         ax.grid(True, linestyle=":", alpha=0.6)
         self.fig_right.tight_layout()
-        self.canvas_right.draw() 
+        self.canvas_right.draw()
 
     def _build_export_df(self, ref_rows: list, fit_rows: list, pred_df: pd.DataFrame) -> pd.DataFrame:
         ref_set = set(ref_rows)
@@ -554,15 +605,21 @@ class IMSCalibrationGUI(QMainWindow):
             "ref": [i in ref_set for i in range(len(self.base_df))],
             "fit": [i in fit_set for i in range(len(self.base_df))],
             "me_fit_keV": np.nan,
-            "sig_me_fit_keV": np.nan,
+            "sig_me_stat_keV": np.nan,
+            "sig_me_sys_keV": np.nan,
+            "sig_me_tot_keV": np.nan,
             "diff_me_keV": np.nan,
+            "pull_stat": np.nan,
             "pull": np.nan,
             "consist_lit_value": pd.NA,
         })
         for r, prow in pred_df.iterrows():
             out.loc[r, "me_fit_keV"] = prow["me_fit_kev"]
-            out.loc[r, "sig_me_fit_keV"] = prow["sig_me_fit_kev"]
+            out.loc[r, "sig_me_stat_keV"] = prow["sig_me_stat_kev"]
+            out.loc[r, "sig_me_sys_keV"] = prow["sig_me_sys_kev"]
+            out.loc[r, "sig_me_tot_keV"] = prow["sig_me_tot_kev"]
             out.loc[r, "diff_me_keV"] = prow["diff_me_kev"]
+            out.loc[r, "pull_stat"] = prow["pull_stat"]
             out.loc[r, "pull"] = prow["pull"]
             out.loc[r, "consist_lit_value"] = bool(prow["consist_lit_value"])
         return out
@@ -598,7 +655,6 @@ class IMSCalibrationGUI(QMainWindow):
             methods_to_save = [self.METHOD_CHEB, self.METHOD_BRHOC]
             default_name = "final_masses.csv"
 
-        # 确保需要保存的方法均已计算完成
         try:
             for m in methods_to_save:
                 if self.export_dfs[m] is None:
